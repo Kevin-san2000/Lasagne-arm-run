@@ -1,0 +1,100 @@
+# Lasagne (PLDI 2022, DOI 10.1145/3519939.3523719) - artifact steps (1) and (2) on GitHub-hosted runners.
+# Job 1 (x86): download the artifact from Zenodo, run step (1) exactly as in the README, pack what the Arm run needs.
+# Job 2 (Arm64): run the 5 benchmark lines of run-all.sh that feed Figs. 12 and 15 -> output.csv.
+# Step (3) (plots) is done offline with the artifact's lasagne-plots image.
+name: Lasagne on Arm (Figs. 12 and 15)
+
+on:
+  workflow_dispatch:
+    inputs:
+      iter_div:
+        description: "Divide run-all.sh's iteration counts by this (1 = unchanged, 10 = quick test run)"
+        required: true
+        default: "1"
+      use_container:
+        description: "Fallback: run the Arm programs inside an arm64 ubuntu:20.04 container"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  x86-stage1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space (preinstalled toolchains not needed here)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af > /dev/null
+          df -h /
+
+      - name: Stage 1 (download, lift + cross-compile, pack)
+        run: |
+          mkdir -p out
+          bash scripts/stage1_and_pack.sh 2>&1 | tee out/stage1_job.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-logs
+          path: |
+            out/*.log
+            out/*.txt
+          retention-days: 30
+
+      - name: Upload files for the Arm run
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-input
+          path: out/arm-input.tar
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  arm-run:
+    needs: x86-stage1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get files from job 1
+        uses: actions/download-artifact@v4
+        with:
+          name: arm-input
+          path: in
+
+      - name: Unpack
+        run: |
+          mkdir -p build
+          tar -xf in/arm-input.tar -C build
+          rm -rf in
+          du -sh build
+
+      - name: Run benchmarks (system info, output check, timed run)
+        # Step limit below the job limit: if it is hit, the step fails and "Upload results" still runs.
+        timeout-minutes: 335
+        env:
+          ITER_DIV: ${{ inputs.iter_div }}
+          USE_CONTAINER: ${{ inputs.use_container }}
+        run: |
+          if [ "$USE_CONTAINER" = "true" ]; then
+            docker run --rm -e ITER_DIV -e IN_CONTAINER=ubuntu:20.04 -v "$PWD:/w" -w /w ubuntu:20.04 bash -c \
+              'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 > /dev/null && bash scripts/arm_run.sh'
+          else
+            bash scripts/arm_run.sh
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-results
+          path: results/
+          retention-days: 30
